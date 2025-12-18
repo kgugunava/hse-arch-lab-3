@@ -1,10 +1,22 @@
 #include "includes.h"
 #include "IPfuncs.h"
+#include <queue>
+#include <mutex>
+#include <condition_variable>
 
 #define BACKLOG 10
 #define MAX_MSG_LEN 1024
 #define FILE "history.txt"
 #define HISTORY_SIZE 20
+
+struct Message {
+    int sender_fd;
+    std::string content;
+};
+
+std::queue<Message> message_queue;
+std::mutex queue_mutex;
+std::condition_variable cv;
 
 std::ofstream output_file;
 std::vector<std::string> history;
@@ -12,7 +24,7 @@ std::vector<std::string> history;
 void write_to_file() {
     output_file.open(FILE);
     output_file.clear();
-    for (std::string iter : history) {
+    for (const auto& iter : history) {
         output_file << iter << std::endl;
     }
     output_file.close();
@@ -27,6 +39,21 @@ void quit(int sockfd) {
             write_to_file();
             exit(0);
         }
+    }
+}
+
+void process_messages() {
+    while (true) {
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        cv.wait(lock, []{ return !message_queue.empty(); });
+        
+        Message msg = message_queue.front();
+        message_queue.pop();
+        lock.unlock();
+
+        std::string response = "Echo: " + msg.content + " from socket: " + std::to_string(msg.sender_fd);
+
+        send(msg.sender_fd, response.c_str(), response.length(), 0);
     }
 }
 
@@ -51,9 +78,9 @@ int main(int argc, char const *argv[]) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICHOST;
+    hints.ai_flags = AI_PASSIVE;
 
-    getaddrinfo(getIP().c_str(), argv[1], &hints, &ai);
+    getaddrinfo(nullptr, argv[1], &hints, &ai);
 
     listener = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 
@@ -68,7 +95,7 @@ int main(int argc, char const *argv[]) {
         return 1;
     }
 
-    std:: cout << "Binding on " << getIP() << ":" << port << std:: endl;
+    std:: cout << "Binding on 0.0.0.0:" << port << std:: endl;
 
     if (bind(listener, ai->ai_addr, ai->ai_addrlen) == -1) {
         perror("bind");
@@ -77,6 +104,7 @@ int main(int argc, char const *argv[]) {
 
     freeaddrinfo(ai);
 
+    std::thread processor(process_messages);
 
     std::ifstream input_file;
     input_file.open(FILE);
@@ -127,7 +155,7 @@ int main(int argc, char const *argv[]) {
                     } else {
                         FD_SET(new_fd, &master);
                         fdmax = (fdmax >= new_fd) ? fdmax : new_fd;
-                        for (std::string iter : history) {
+                        for (const auto& iter : history) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             if (send(new_fd, iter.c_str(), sizeof(iter.c_str()), 0) == -1) {
                                 perror("send");
@@ -154,21 +182,19 @@ int main(int argc, char const *argv[]) {
                         if (usernames.find(i) == usernames.end()) {
                             usernames[i] = buffer;
                         } else {
-                            strcpy(buffer, (usernames[i] + ": " + std::string(buffer)).c_str());
-                            std::cout << buffer << std::endl;
+                            std::string full_msg = usernames[i] + ": " + std::string(buffer);
+                            
+                            {
+                                std::lock_guard<std::mutex> lock(queue_mutex);
+                                message_queue.push({i, full_msg});
+                            }
+                            cv.notify_one();
+
+                            std::cout << full_msg << std::endl;
                             if (history.size() >= HISTORY_SIZE) {
                                 history.erase(history.begin());
                             }
-                            history.push_back(buffer);
-                            for (int j = 0; j <= fdmax; j++) {
-                                if (FD_ISSET(j, &master)) {
-                                    if (j != listener && j != i) {
-                                        if (send(j, buffer, sizeof(buffer), 0) == -1) {
-                                            perror("send");
-                                        }
-                                    }
-                                }
-                            }
+                            history.push_back(full_msg);
                         }
                     }
                 } 
@@ -176,5 +202,6 @@ int main(int argc, char const *argv[]) {
         }
     }
     wait_for_input.join();
+    processor.join();
     return 0;
 }
